@@ -1019,8 +1019,12 @@ def _core_record_lines(
         ),
         "",
         (
-            "Reproduction must use the locked source object, the builder "
-            "overlay and every"
+            "Reproduction must use the locked source object and every"
+            if overlay is None
+            else (
+                "Reproduction must use the locked source object, the builder "
+                "overlay and every"
+            )
         ),
         (
             "dependency artifact below. Do not resolve a tag, `latest` URL, "
