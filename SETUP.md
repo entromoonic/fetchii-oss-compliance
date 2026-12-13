@@ -46,10 +46,13 @@ and publisher. Every conforming production run must follow this order:
    object; it must not resolve the upstream tag, `latest` URL, or package range again.
 3. For fetchii-core, before installing dependencies, turn exactly six resolver reports
    (`runtime`, `build`, `pyinstaller`, `repair`, `curl-arm64`, and `curl-x86-64`) into
-   one canonical v2 input lock. The lock contains the full yt-dlp tag and commit, exact
-   CPython and pip versions for the macOS/universal2 toolchain, exact mutagen version,
-   every resolved dependency version, and each immutable PyPI URL/SHA-256. The build
-   installs only lock entries.
+   one canonical schema 3 input lock. The lock contains the release version, the
+   upstream identity (channel `stable` or `nightly`, upstream version, full yt-dlp
+   commit), the builder overlay archive and the build recipe, exact CPython and pip
+   versions for the macOS/universal2 toolchain, exact mutagen version, every resolved
+   dependency version, and each immutable PyPI URL/SHA-256. The build installs only
+   lock entries. (Schema 2 locks, the earlier format, carry the yt-dlp tag instead of
+   the upstream identity and have no overlay, recipe, or reissue field.)
 4. Bind release claims according to the component:
    - aria2 uses deterministic `aria2-record/v4`. Builder hashes stable snapshots of the
      carried source archive and signed artifact, renders the record from those hashes,
@@ -66,6 +69,11 @@ and publisher. Every conforming production run must follow this order:
      captured display version, artifact URL, artifact SHA-256, and input-lock SHA-256.
      The core object metadata, manifest, and OSS record must contain the same lock
      digest.
+   - A fetchii-core reissue republishes an earlier release's signed artifact under a
+     newer release version and builds nothing. Its lock is derived from the earlier
+     release's recorded lock and the new release version only, and its manifest
+     repeats the earlier artifact SHA-256 and display version. The earlier lock and
+     manifest must already be in this repository.
 5. Stage only the immutable source/lock objects. Record paths are fixed at
    `aria2/versions/{releaseVersion}.md`,
    `aria2/versions/evidence/{releaseVersion}.json`,
@@ -113,8 +121,11 @@ CI runs the check form and a local Markdown-link scan. Adding a component record
 regenerating the index fails the policy check. A core record is accepted only when its
 entire byte sequence matches the independent lock-bound renderer, including display
 version, artifact, source, toolchain, license, build recipe, reproduction rules,
-dependency table, and fixed lock link. The renderer receives display/artifact values
-only from the canonical fixed-path manifest, never by parsing the record under test.
+dependency table, and fixed lock link; for v4 records also the release and upstream
+versions, the reissue line, and the builder overlay. The renderer receives
+display/artifact values only from the canonical fixed-path manifest, never by parsing
+the record under test. The lock schema selects the record schema: a schema 2 lock
+renders `fetchii-core-record/v3` and a schema 3 lock renders `fetchii-core-record/v4`.
 
 ## Historical boundary
 
@@ -123,6 +134,7 @@ only from the canonical fixed-path manifest, never by parsing the record under t
 records and contain recipe-only or placeholder evidence. They remain labelled legacy
 in the index and are not proof of a captured digest. The exact historical aria2/core
 bytes are pinned; another legacy aria2/core path is rejected. New aria2 records must
-use v4 and new core records must use v3. An existing path with different bytes is
+use v4 and new core records must use a locked format: v4 with a schema 3 lock, or the
+earlier v3 with a schema 2 lock. An existing path with different bytes is
 release-blocking;
 publishers must never silently replace it.

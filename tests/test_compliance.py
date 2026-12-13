@@ -976,7 +976,8 @@ class CompliancePolicyTests(unittest.TestCase):
                 sum("must use the locked v4 schema" in error for error in errors), 1
             )
             self.assertEqual(
-                sum("must use the locked v3 schema" in error for error in errors), 1
+                sum("must use the locked v3 or v4 schema" in error for error in errors),
+                1,
             )
 
     def test_repository_pins_every_pre_policy_recipe_byte(self) -> None:

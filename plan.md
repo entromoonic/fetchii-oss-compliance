@@ -1,3 +1,11 @@
+# fetchii-core lock schema 3 and record v4 — 2026-12-13
+
+- New fetchii-core locks are schema 3 and render `fetchii-core-record/v4`. They record the release version separately from the upstream yt-dlp identity (`stable` or `nightly` channel, upstream version, commit), name a reviewed build recipe and a digest-named builder overlay source archive, and may mark a release as a reissue of an earlier one.
+- `check_compliance.py` accepts exactly two format pairs, selected by the lock schema: schema 2 lock → v3 record (unchanged) and schema 3 lock → v4 record. Both are matched byte for byte against the lock-bound renderer. The pairs cannot be mixed.
+- A reissue is accepted only when the earlier release's lock and manifest are already recorded, the new lock is exactly the lock derived from the earlier lock and the new release version, and the manifest repeats the earlier artifact SHA-256 and display version.
+- No historical record, lock or manifest changes, and the pinned index generator is unchanged; it lists v4 core records as `legacy/manual record`.
+- This policy change must merge before Builder publishes the first schema 3 core release, otherwise the record-first compliance PR fails its required check.
+
 # FFmpeg LAME (MP3) build profile — 2026-11-04
 
 - Builder adds LGPL libmp3lame (LAME 4.0) to the FFmpeg build so the app can encode MP3. New Builder locks carry a seventh source, `lame-source.tar.gz`, and the configure flag `--enable-libmp3lame` right after `--enable-libdav1d`.
