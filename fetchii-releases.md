@@ -24,6 +24,7 @@ this page does not make a legal sufficiency claim or map app release numbers.
 | [fetchii-core 2026.11.23 — corresponding-source record](fetchii-core/versions/2026.11.23.md) | locked v3 record |
 | [fetchii-core 2026.12.06 — corresponding-source record](fetchii-core/versions/2026.12.06.md) | locked v3 record |
 | [fetchii-core 2026.12.12 — corresponding-source record](fetchii-core/versions/2026.12.12.md) | locked v3 record |
+| [fetchii-core 2026.12.13 — corresponding-source record](fetchii-core/versions/2026.12.13.md) | legacy/manual record |
 
 ## ffmpeg
 
