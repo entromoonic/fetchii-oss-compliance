@@ -3,8 +3,8 @@
 Fetchii, by **Entromoonic, Ltd.**, is a closed-source application, but it
 redistributes a few components licensed under the GNU **GPL / LGPL**. This repository
 exists to preserve the corresponding-source and build-input records associated with
-redistributed binaries. Generated core v3 records bind an exact binary digest to a
-locked source object, source revision, exact toolchain, and deterministic dependency
+redistributed binaries. Generated core records (v3 and v4) bind an exact binary digest
+to a locked source object, source revision, exact toolchain, and deterministic dependency
 lock. Older recipe-only entries are retained and explicitly labelled as legacy; their
 presence is not presented as proof that a missing historical digest was captured.
 Generated aria2 v4 records separately bind a Builder release version and an upstream
@@ -47,13 +47,35 @@ The corresponding source must match the **exact binary received**. Generated rec
 kept under each component's `versions/` directory and include the binary SHA-256. A
 generated record points only to the source archive captured during the build and to its
 recorded SHA-256 and byte length; it never asks a reviewer to rediscover provenance by
-resolving an upstream tag or `latest` URL again. fetchii-core v3 records additionally
-carry the exact yt-dlp tag and commit and a canonical v2 lock containing exact CPython
+resolving an upstream tag or `latest` URL again. fetchii-core records additionally
+carry the exact yt-dlp commit and a canonical input lock containing exact CPython
 and pip versions for a macOS/universal2 toolchain, every dependency resolved across all
 six build scopes, immutable PyPI artifact URLs, and source hashes. An independent
 canonical release manifest supplies the expected display version, artifact URL and
 artifact SHA-256; record policy never accepts those claims merely because the record
 asserts them itself.
+
+fetchii-core records exist in exactly two format pairs. The lock schema selects the
+record schema, and the two cannot be mixed:
+
+- **Schema 2 lock → `fetchii-core-record/v3`** (the earlier format). The release
+  version is the upstream yt-dlp tag and the build is one fixed PyInstaller command.
+  Records in this format stay valid and are never rewritten.
+- **Schema 3 lock → `fetchii-core-record/v4`.** The release version is Fetchii's own
+  and is recorded separately from the upstream identity: the upstream channel
+  (`stable` or `nightly`), the upstream version, and the commit. A release version
+  never predates its upstream version. The lock names a reviewed build recipe, and the
+  record lists that recipe's steps. For the current recipe the lock also names a
+  *builder overlay*: a small source archive, stored under its own SHA-256, holding the
+  files the build adds to the yt-dlp tree. The overlay is part of the corresponding
+  source, and the record links it next to the locked source object.
+
+A v4 record may be a **reissue** (`Reissue of`): the identical signed artifact of an
+earlier recorded release, republished under a newer release version without a rebuild.
+Policy accepts a reissue only when the earlier release's lock and manifest are recorded
+here, the new lock is exactly the lock derived from the earlier lock and the new release
+version (the same source commit and archive bytes, toolchain, and dependencies), and the
+manifest repeats the earlier release's artifact SHA-256 and display version.
 
 Immutable release paths are version-keyed rather than digest-suffixed:
 `aria2/versions/{releaseVersion}.md`, `fetchii-core/versions/{version}.md`, and
@@ -86,7 +108,10 @@ uppercase digests, missing/orphan evidence, older schemas, and extra record byte
 The deterministic [`fetchii-releases.md`](fetchii-releases.md) page is a convenience
 index of component records. It is generated from the repository tree and checked in CI;
 the per-component records remain the primary path. The index does not claim to map app
-release numbers and does not turn a legacy recipe into a locked record.
+release numbers and does not turn a legacy recipe into a locked record. The pinned index
+generator predates the v4 core format and lists v4 core records as
+`legacy/manual record`; the policy check, not the index label, establishes that a
+record is locked.
 
 The required Builder protocol is record-first: source/lock inputs are staged first, the
 OSS record and its canonical sidecar evidence are preserved with a fast-forward-safe

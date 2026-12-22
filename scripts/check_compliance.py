@@ -38,21 +38,51 @@ PACKAGE_VERSION = re.compile(
     r"(?:\+[a-z0-9]+(?:[._-][a-z0-9]+)*)?$"
 )
 LINK = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
-CORE_RECORD_SCHEMA = "fetchii-core-record/v3"
+# fetchii-core accepts exactly two format pairs, selected by the lock schema:
+# a schema 2 lock renders a v3 record (the earlier format, in which the release
+# version is the upstream tag) and a schema 3 lock renders a v4 record.
+CORE_LEGACY_LOCK_SCHEMA_VERSION = 2
+CORE_LOCK_SCHEMA_VERSION = 3
+CORE_LEGACY_RECORD_SCHEMA = "fetchii-core-record/v3"
+CORE_RECORD_SCHEMA = "fetchii-core-record/v4"
+CORE_LOCKED_RECORD_STATUSES = ("locked v3 record", "locked v4 record")
 ARIA2_RECORD_SCHEMA = "aria2-record/v4"
 ARIA2_BUILDER_REPOSITORY = "dynamicfire/fetchii-aria2-builder"
 CORE_MANIFEST_SCHEMA_VERSION = 1
 CORE_SOURCE_REPOSITORY = "https://github.com/yt-dlp/yt-dlp.git"
 CORE_SOURCE_HOST = "downloads.beamdrop.entromoonic.com"
 CORE_SOURCE_PREFIX = "/fetchii-core/sources"
+CORE_OVERLAY_PREFIX = "/fetchii-core/overlays"
 CORE_ARTIFACT_PREFIX = "/fetchii-core"
+CORE_UPSTREAM_CHANNELS = ("stable", "nightly")
+CORE_NIGHTLY_VERSION = re.compile(r"^([0-9]{4}\.[0-9]{2}\.[0-9]{2})\.([0-9]{6})$")
+CORE_STABLE_RELEASES = "yt-dlp/yt-dlp"
+CORE_NIGHTLY_RELEASES = "yt-dlp/yt-dlp-nightly-builds"
+# Recipe v1 is the one every schema 2 release was built with. A schema 3 lock
+# names it only when it reissues such a release under a newer release version.
+CORE_BUILD_RECIPE_LEGACY = "fetchii-core-build/v1"
+CORE_BUILD_RECIPE = "fetchii-core-build/v2"
+CORE_OVERLAY_DIRECTORY = "fetchii-overlay"
+CORE_OVERLAY_HOOK = f"{CORE_OVERLAY_DIRECTORY}/fetchii_core_hooks.py"
+CORE_OVERLAY_STAMP = f"{CORE_OVERLAY_DIRECTORY}/stamp_core_version.py"
+# A schema 3 lock must name the one reviewed resolver pip, as an exact wheel.
+CORE_RESOLVER_PIP_VERSION = "25.1.1"
+CORE_RESOLVER_PIP_URL = (
+    "https://files.pythonhosted.org/packages/29/a2/"
+    "d40fb2460e883eca5199c62cfc2463fd261f760556ae6290f88488c362c0/"
+    "pip-25.1.1-py3-none-any.whl"
+)
+CORE_RESOLVER_PIP_SHA256 = (
+    "2913a38a2abf4ea6b64ab507bd9e967f3b53dc1ede74b01b0931e1ce548751af"
+)
 POLICY_WORKFLOW = Path(".github/workflows/compliance-policy.yml")
 DEPENDENCY_HOST = "files.pythonhosted.org"
 MAX_SOURCE_ARCHIVE_BYTES = 1_000_000_000
+MAX_OVERLAY_ARCHIVE_BYTES = 1_048_576
 MAX_RECORD_BYTES = 1_000_000
 # These recipe-only records predate the locked-record policy. Pinning their exact
 # bytes preserves history without treating them as digest evidence or allowing a
-# newly added legacy record to bypass the v3 requirement.
+# newly added legacy record to bypass the locked-record requirement.
 HISTORICAL_ARIA2_RECIPE_SHA256 = {
     "1.37.0": "fbd8da733239fc314cb793c729addafc1c884f8e52938b686cbe2c9fafeded53",
 }
@@ -322,39 +352,54 @@ def load_validated_release_manifest(
     return value, raw
 
 
-def load_validated_lock(path: Path) -> tuple[dict[str, object], bytes]:
-    value, raw = _load_canonical_json(path)
-    if not isinstance(value, dict) or set(value) != {
-        "schemaVersion",
-        "component",
-        "version",
-        "source",
-        "toolchain",
-        "dependencies",
-    }:
-        raise ComplianceError("unexpected core lock fields")
-    schema_version = value.get("schemaVersion")
-    if (
-        type(schema_version) is not int
-        or schema_version != 2
-        or value.get("component") != "fetchii-core"
-    ):
-        raise ComplianceError("unsupported core lock schema")
-    version = _require_calver(value.get("version"), label="core lock version")
-    source = value.get("source")
-    if not isinstance(source, dict) or set(source) != {
-        "repository",
-        "tag",
-        "commit",
-        "archiveUrl",
-        "archiveSha256",
-        "archiveSize",
-    }:
-        raise ComplianceError("core lock source schema is incomplete")
+def _require_core_upstream(
+    channel: object, upstream_version: object, *, release_version: str
+) -> None:
+    """Validate the upstream identity that a release version stands for.
+
+    The release version is Fetchii's own. It may equal the upstream date or be
+    later, but it can never predate it.
+    """
+
+    if not isinstance(channel, str) or channel not in CORE_UPSTREAM_CHANNELS:
+        raise ComplianceError("core upstream channel must be stable or nightly")
+    if channel == "stable":
+        upstream_date = _require_calver(
+            upstream_version, label="upstream stable version"
+        )
+    else:
+        match = (
+            CORE_NIGHTLY_VERSION.fullmatch(upstream_version)
+            if isinstance(upstream_version, str)
+            else None
+        )
+        if match is None:
+            raise ComplianceError(
+                "upstream nightly version must be an exact YYYY.MM.DD.HHMMSS tag"
+            )
+        upstream_date = _require_calver(match.group(1), label="upstream nightly date")
+        try:
+            datetime.strptime(match.group(2), "%H%M%S")
+        except ValueError as error:
+            raise ComplianceError(
+                "upstream nightly version does not end in a real time of day"
+            ) from error
+    if release_version < upstream_date:
+        raise ComplianceError(
+            "core release version must not predate its upstream version"
+        )
+
+
+def core_upstream_release_url(channel: str, upstream_version: str) -> str:
+    repository = CORE_STABLE_RELEASES if channel == "stable" else CORE_NIGHTLY_RELEASES
+    return f"https://github.com/{repository}/releases/tag/{upstream_version}"
+
+
+def _validate_core_lock_source(source: dict[str, object], *, version: str) -> None:
+    """Bind the source object to the release version, commit, and exact bytes."""
+
     if source.get("repository") != CORE_SOURCE_REPOSITORY:
         raise ComplianceError("core lock source repository is not canonical yt-dlp")
-    if source.get("tag") != version:
-        raise ComplianceError("core lock source tag does not match its version")
     commit = source.get("commit")
     digest = source.get("archiveSha256")
     if not isinstance(commit, str) or not COMMIT.fullmatch(commit):
@@ -380,6 +425,48 @@ def load_validated_lock(path: Path) -> tuple[dict[str, object], bytes]:
             "core lock source URL is not bound to version, commit, and digest"
         )
 
+
+def _validate_core_lock_overlay(overlay: object) -> None:
+    """Bind the builder overlay to its own bytes: the object key is the digest."""
+
+    if not isinstance(overlay, dict) or set(overlay) != {
+        "archiveUrl",
+        "archiveSha256",
+        "archiveSize",
+    }:
+        raise ComplianceError("core lock builder overlay schema is incomplete")
+    digest = overlay.get("archiveSha256")
+    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+        raise ComplianceError("core lock builder overlay SHA-256 is invalid")
+    size = overlay.get("archiveSize")
+    if (
+        not isinstance(size, int)
+        or isinstance(size, bool)
+        or size <= 0
+        or size > MAX_OVERLAY_ARCHIVE_BYTES
+    ):
+        raise ComplianceError("core lock builder overlay size is invalid")
+    overlay_url = _require_https_url(overlay.get("archiveUrl"), label="builder overlay")
+    parsed_overlay = urlsplit(overlay_url)
+    if (
+        parsed_overlay.hostname != CORE_SOURCE_HOST
+        or parsed_overlay.path != f"{CORE_OVERLAY_PREFIX}/{digest}.tar"
+    ):
+        raise ComplianceError(
+            "core lock builder overlay URL is not the immutable object named by "
+            "the overlay SHA-256"
+        )
+
+
+def _validate_core_lock_inputs(
+    value: dict[str, object], *, reviewed_resolver_pip: bool
+) -> None:
+    """Validate the toolchain and dependency sections shared by both lock schemas.
+
+    Only schema 3 pins the resolver pip to the one reviewed wheel; schema 2
+    locks are validated exactly as they always were.
+    """
+
     toolchain = value.get("toolchain")
     if not isinstance(toolchain, dict) or set(toolchain) != {
         "pythonImplementation",
@@ -400,7 +487,9 @@ def load_validated_lock(path: Path) -> tuple[dict[str, object], bytes]:
         raise ComplianceError("core lock target platform must be macos")
     if toolchain.get("targetArchitecture") != "universal2":
         raise ComplianceError("core lock target architecture must be universal2")
-    _require_exact_version(toolchain.get("pipVersion"), name="pip")
+    pip_version = _require_exact_version(toolchain.get("pipVersion"), name="pip")
+    if reviewed_resolver_pip and pip_version != CORE_RESOLVER_PIP_VERSION:
+        raise ComplianceError("core lock resolver pip version is not reviewed")
 
     dependencies = value.get("dependencies")
     if not isinstance(dependencies, list) or not dependencies:
@@ -408,6 +497,7 @@ def load_validated_lock(path: Path) -> tuple[dict[str, object], bytes]:
     previous_name = ""
     observed_scopes: set[str] = set()
     mutagen_runtime = False
+    resolver_pip = False
     filenames: dict[str, dict[str, str]] = {scope: {} for scope in REQUIRED_SCOPES}
     for dependency in dependencies:
         if not isinstance(dependency, dict) or set(dependency) != {
@@ -423,7 +513,9 @@ def load_validated_lock(path: Path) -> tuple[dict[str, object], bytes]:
                 "core lock dependency names are not canonical and sorted"
             )
         previous_name = canonical_name
-        _require_exact_version(dependency.get("version"), name=canonical_name)
+        dependency_version = _require_exact_version(
+            dependency.get("version"), name=canonical_name
+        )
         artifacts = dependency.get("artifacts")
         if not isinstance(artifacts, list) or not artifacts:
             raise ComplianceError(
@@ -490,11 +582,234 @@ def load_validated_lock(path: Path) -> tuple[dict[str, object], bytes]:
             raise ComplianceError(
                 f"core lock dependency {canonical_name} artifacts are not canonical"
             )
+        if reviewed_resolver_pip and canonical_name == "pip":
+            if dependency_version != CORE_RESOLVER_PIP_VERSION or artifacts != [
+                {
+                    "scope": "build",
+                    "url": CORE_RESOLVER_PIP_URL,
+                    "sha256": CORE_RESOLVER_PIP_SHA256,
+                }
+            ]:
+                raise ComplianceError(
+                    "core lock resolver pip must be the exact build-scope wheel"
+                )
+            resolver_pip = True
     if observed_scopes != set(REQUIRED_SCOPES):
         raise ComplianceError("core lock does not cover all six required scopes")
     if not mutagen_runtime:
         raise ComplianceError("core lock runtime scope does not contain mutagen")
+    if reviewed_resolver_pip and not resolver_pip:
+        raise ComplianceError("core lock build scope does not contain resolver pip")
+
+
+def _validate_legacy_core_lock(value: dict[str, object]) -> None:
+    """Schema 2: the upstream tag is the release version; one fixed recipe."""
+
+    if set(value) != {
+        "schemaVersion",
+        "component",
+        "version",
+        "source",
+        "toolchain",
+        "dependencies",
+    }:
+        raise ComplianceError("unexpected core lock fields")
+    version = _require_calver(value.get("version"), label="core lock version")
+    source = value.get("source")
+    if not isinstance(source, dict) or set(source) != {
+        "repository",
+        "tag",
+        "commit",
+        "archiveUrl",
+        "archiveSha256",
+        "archiveSize",
+    }:
+        raise ComplianceError("core lock source schema is incomplete")
+    if source.get("tag") != version:
+        raise ComplianceError("core lock source tag does not match its version")
+    _validate_core_lock_source(source, version=version)
+    _validate_core_lock_inputs(value, reviewed_resolver_pip=False)
+
+
+def _validate_current_core_lock(value: dict[str, object]) -> None:
+    """Schema 3: separate release and upstream identities, overlay, and recipe."""
+
+    if set(value) != {
+        "schemaVersion",
+        "component",
+        "version",
+        "reissueOf",
+        "source",
+        "overlay",
+        "buildRecipe",
+        "toolchain",
+        "dependencies",
+    }:
+        raise ComplianceError("unexpected core lock fields")
+    version = _require_calver(value.get("version"), label="core lock version")
+    reissue_of = value.get("reissueOf")
+    if reissue_of is not None:
+        _require_calver(reissue_of, label="core lock reissued version")
+        assert isinstance(reissue_of, str)
+        if reissue_of >= version:
+            raise ComplianceError("a core reissue must carry a newer release version")
+    source = value.get("source")
+    if not isinstance(source, dict) or set(source) != {
+        "repository",
+        "channel",
+        "upstreamVersion",
+        "commit",
+        "archiveUrl",
+        "archiveSha256",
+        "archiveSize",
+    }:
+        raise ComplianceError("core lock source schema is incomplete")
+    _require_core_upstream(
+        source.get("channel"), source.get("upstreamVersion"), release_version=version
+    )
+    _validate_core_lock_source(source, version=version)
+    recipe = value.get("buildRecipe")
+    overlay = value.get("overlay")
+    if not isinstance(recipe, str):
+        raise ComplianceError("core lock build recipe is not a reviewed recipe")
+    if recipe == CORE_BUILD_RECIPE:
+        _validate_core_lock_overlay(overlay)
+    elif recipe == CORE_BUILD_RECIPE_LEGACY:
+        if overlay is not None:
+            raise ComplianceError("the legacy core build recipe has no builder overlay")
+        if reissue_of is None or source.get("channel") != "stable":
+            raise ComplianceError(
+                "the legacy core build recipe is only valid for a reissued "
+                "stable release"
+            )
+    else:
+        raise ComplianceError("core lock build recipe is not a reviewed recipe")
+    _validate_core_lock_inputs(value, reviewed_resolver_pip=True)
+
+
+def load_validated_lock(path: Path) -> tuple[dict[str, object], bytes]:
+    """Load a canonical schema 2 or schema 3 core input lock."""
+
+    value, raw = _load_canonical_json(path)
+    if not isinstance(value, dict):
+        raise ComplianceError("unexpected core lock fields")
+    schema_version = value.get("schemaVersion")
+    if (
+        type(schema_version) is not int
+        or schema_version
+        not in (CORE_LEGACY_LOCK_SCHEMA_VERSION, CORE_LOCK_SCHEMA_VERSION)
+        or value.get("component") != "fetchii-core"
+    ):
+        raise ComplianceError("unsupported core lock schema")
+    if schema_version == CORE_LEGACY_LOCK_SCHEMA_VERSION:
+        _validate_legacy_core_lock(value)
+    else:
+        _validate_current_core_lock(value)
     return value, raw
+
+
+def derive_core_reissue_lock(
+    base: dict[str, object], *, version: str
+) -> dict[str, object]:
+    """Return the only lock a reissue of ``base`` under ``version`` may carry.
+
+    A reissue republishes the identical signed artifact, so everything that
+    went into it stays the same. Only the release version changes, and with it
+    the key the unchanged source archive is stored under.
+    """
+
+    base_source = base["source"]
+    assert isinstance(base_source, dict)
+    if base["schemaVersion"] == CORE_LEGACY_LOCK_SCHEMA_VERSION:
+        channel, upstream_version = "stable", base_source["tag"]
+        overlay, recipe = None, CORE_BUILD_RECIPE_LEGACY
+    else:
+        channel = base_source["channel"]
+        upstream_version = base_source["upstreamVersion"]
+        overlay, recipe = base["overlay"], base["buildRecipe"]
+    commit = base_source["commit"]
+    digest = base_source["archiveSha256"]
+    return {
+        "schemaVersion": CORE_LOCK_SCHEMA_VERSION,
+        "component": "fetchii-core",
+        "version": version,
+        "reissueOf": base["version"],
+        "source": {
+            "repository": base_source["repository"],
+            "channel": channel,
+            "upstreamVersion": upstream_version,
+            "commit": commit,
+            "archiveUrl": (
+                f"https://{CORE_SOURCE_HOST}{CORE_SOURCE_PREFIX}/"
+                f"{version}/{commit}/{digest}.tar.gz"
+            ),
+            "archiveSha256": digest,
+            "archiveSize": base_source["archiveSize"],
+        },
+        "overlay": overlay,
+        "buildRecipe": recipe,
+        "toolchain": base["toolchain"],
+        "dependencies": base["dependencies"],
+    }
+
+
+def _require_core_reissue_binding(
+    lock: dict[str, object],
+    raw_lock: bytes,
+    *,
+    versions_directory: Path,
+    artifact_sha256: str,
+    display_version: str,
+) -> None:
+    """Bind a reissue to the earlier release it republishes.
+
+    The earlier lock and release manifest must already be recorded here. The
+    new lock must be byte-for-byte the one derived from the earlier lock, and
+    the artifact claims must be those of the earlier release: a reissue is the
+    identical signed artifact under a newer release version.
+    """
+
+    reissue_of = lock.get("reissueOf")
+    if reissue_of is None:
+        return
+    version = lock["version"]
+    assert isinstance(reissue_of, str) and isinstance(version, str)
+    try:
+        base, raw_base = load_validated_lock(
+            versions_directory / "locks" / f"{reissue_of}.json"
+        )
+    except ComplianceError as error:
+        raise ComplianceError(
+            f"reissued release {reissue_of} has no valid input lock: {error}"
+        ) from error
+    if base["version"] != reissue_of:
+        raise ComplianceError(
+            f"reissued release {reissue_of} input lock does not match its path"
+        )
+    if raw_lock != canonical_json_bytes(
+        derive_core_reissue_lock(base, version=version)
+    ):
+        raise ComplianceError(
+            f"reissue input lock is not exactly derived from the {reissue_of} input lock"
+        )
+    try:
+        base_manifest, _ = load_validated_release_manifest(
+            versions_directory / "manifests" / f"{reissue_of}.json",
+            expected_version=reissue_of,
+            raw_lock=raw_base,
+        )
+    except ComplianceError as error:
+        raise ComplianceError(
+            f"reissued release {reissue_of} has no valid release manifest: {error}"
+        ) from error
+    if artifact_sha256 != base_manifest["artifactSha256"]:
+        raise ComplianceError(
+            f"reissue artifact SHA-256 differs from the {reissue_of} release"
+        )
+    if display_version != base_manifest["displayVersion"]:
+        raise ComplianceError(
+            f"reissue display version differs from the {reissue_of} release"
+        )
 
 
 def validate_lock(path: Path, *, root: Path = ROOT) -> list[str]:
@@ -525,35 +840,25 @@ def dependency_rows(lock: dict[str, object]) -> list[str]:
     return rows
 
 
-def render_core_record(
+def _legacy_core_record_lines(
     lock: dict[str, object],
-    raw_lock: bytes,
     *,
+    lock_digest: str,
     artifact_url: str,
     artifact_sha256: str,
     display_version: str,
-) -> bytes:
-    """Render the one canonical record byte sequence accepted by repository policy."""
+) -> list[str]:
+    """The v3 record of a schema 2 lock. These bytes must never change."""
 
     version = lock["version"]
-    if not isinstance(version, str):  # Defensive: validated locks always satisfy this.
-        raise ComplianceError("core lock version is missing")
-    if not DISPLAY_VERSION.fullmatch(display_version):
-        raise ComplianceError(
-            "core display version must be eight lowercase hex characters"
-        )
-    if not SHA256.fullmatch(artifact_sha256):
-        raise ComplianceError("core artifact SHA-256 is invalid")
-    artifact_url = _require_immutable_core_artifact_url(artifact_url, version=version)
-    lock_digest = hashlib.sha256(raw_lock).hexdigest()
     source = lock["source"]
     toolchain = lock["toolchain"]
     assert isinstance(source, dict) and isinstance(toolchain, dict)
-    lines = [
+    return [
         "<!-- generated by release_records.py; deterministic; do not edit -->",
         f"# fetchii-core {version} — corresponding-source record",
         "",
-        f"- **Schema:** `{CORE_RECORD_SCHEMA}`",
+        f"- **Schema:** `{CORE_LEGACY_RECORD_SCHEMA}`",
         f"- **Display version:** `{display_version}`",
         (
             f"- **Artifact:** [immutable tarball]({artifact_url}) "
@@ -602,6 +907,180 @@ def render_core_record(
         *dependency_rows(lock),
         "",
     ]
+
+
+def _core_build_steps(lock: dict[str, object]) -> list[str]:
+    """Expand the lock's reviewed build recipe into its ordered steps."""
+
+    source = lock["source"]
+    assert isinstance(source, dict)
+    recipe = lock["buildRecipe"]
+    steps: list[str] = []
+    if lock["overlay"] is not None:
+        steps.append(
+            "Unpack the locked source object, then unpack the builder overlay inside "
+            f"its `yt-dlp/` directory (it adds `{CORE_OVERLAY_DIRECTORY}/`)."
+        )
+    if recipe == CORE_BUILD_RECIPE and source["channel"] == "nightly":
+        steps.append(
+            f"`python3 {CORE_OVERLAY_STAMP} --version {source['upstreamVersion']} "
+            f"--channel nightly --origin {CORE_NIGHTLY_RELEASES} "
+            f"--commit {source['commit']}`"
+        )
+    steps.append("`python3 devscripts/make_lazy_extractors.py`")
+    steps.append(
+        "`python3 -m bundle.pyinstaller --onedir --target-architecture universal2"
+        + (
+            f" --runtime-hook={CORE_OVERLAY_HOOK}`"
+            if recipe == CORE_BUILD_RECIPE
+            else "`"
+        )
+    )
+    return steps
+
+
+def _core_record_lines(
+    lock: dict[str, object],
+    *,
+    lock_digest: str,
+    artifact_url: str,
+    artifact_sha256: str,
+    display_version: str,
+) -> list[str]:
+    """The v4 record of a schema 3 lock."""
+
+    version = lock["version"]
+    source = lock["source"]
+    toolchain = lock["toolchain"]
+    assert isinstance(source, dict) and isinstance(toolchain, dict)
+    channel = source["channel"]
+    upstream_version = source["upstreamVersion"]
+    assert isinstance(channel, str) and isinstance(upstream_version, str)
+    reissue_of = lock["reissueOf"]
+    overlay = lock["overlay"]
+    return [
+        "<!-- generated by release_records.py; deterministic; do not edit -->",
+        f"# fetchii-core {version} — corresponding-source record",
+        "",
+        f"- **Schema:** `{CORE_RECORD_SCHEMA}`",
+        f"- **Release version:** `{version}`",
+        f"- **Upstream version:** `{upstream_version}` (`{channel}`)",
+        (
+            "- **Reissue of:** none"
+            if reissue_of is None
+            else (
+                f"- **Reissue of:** [`{reissue_of}`]({reissue_of}.md); "
+                "the artifact bytes are identical to that release"
+            )
+        ),
+        f"- **Display version:** `{display_version}`",
+        (
+            f"- **Artifact:** [immutable tarball]({artifact_url}) "
+            f"(`sha256: {artifact_sha256}`)"
+        ),
+        f"- **Input lock:** [`{lock_digest}`](locks/{version}.json)",
+        f"- **Source repository:** [{source['repository']}]({source['repository']})",
+        (
+            f"- **Upstream release:** [yt-dlp {channel} {upstream_version}]"
+            f"({core_upstream_release_url(channel, upstream_version)})"
+        ),
+        (
+            f"- **yt-dlp commit:** [`{source['commit']}`]"
+            f"(https://github.com/yt-dlp/yt-dlp/commit/{source['commit']})"
+        ),
+        (
+            f"- **Locked source object:** [archive]({source['archiveUrl']}) "
+            f"(`sha256: {source['archiveSha256']}`, "
+            f"`{source['archiveSize']}` bytes)"
+        ),
+        (
+            "- **Builder overlay:** none"
+            if overlay is None
+            else (
+                f"- **Builder overlay:** [archive]({overlay['archiveUrl']}) "
+                f"(`sha256: {overlay['archiveSha256']}`, "
+                f"`{overlay['archiveSize']}` bytes)"
+            )
+        ),
+        (
+            "- **Toolchain:** "
+            f"{toolchain['pythonImplementation']} {toolchain['pythonVersion']}, "
+            f"pip {toolchain['pipVersion']}, "
+            f"{toolchain['targetPlatform']} {toolchain['targetArchitecture']}."
+        ),
+        (
+            "- **License:** the bundle includes `mutagen` under "
+            "GPLv2-or-later; see `../GPLv2.txt`."
+        ),
+        f"- **Build recipe (`{lock['buildRecipe']}`):**",
+        *(
+            f"  {index}. {step}"
+            for index, step in enumerate(_core_build_steps(lock), start=1)
+        ),
+        "",
+        (
+            "Reproduction must use the locked source object and every"
+            if overlay is None
+            else (
+                "Reproduction must use the locked source object, the builder "
+                "overlay and every"
+            )
+        ),
+        (
+            "dependency artifact below. Do not resolve a tag, `latest` URL, "
+            "package range, or"
+        ),
+        "installed environment again.",
+        "",
+        "## Locked dependencies",
+        "",
+        "| Name | Exact version | Source artifact(s) |",
+        "|---|---:|---|",
+        *dependency_rows(lock),
+        "",
+    ]
+
+
+def render_core_record(
+    lock: dict[str, object],
+    raw_lock: bytes,
+    *,
+    artifact_url: str,
+    artifact_sha256: str,
+    display_version: str,
+) -> bytes:
+    """Render the one canonical record byte sequence accepted by repository policy.
+
+    The lock schema selects the record schema: a schema 2 lock renders a v3
+    record and a schema 3 lock renders a v4 record. No other pairing exists.
+    """
+
+    version = lock["version"]
+    if not isinstance(version, str):  # Defensive: validated locks always satisfy this.
+        raise ComplianceError("core lock version is missing")
+    if not DISPLAY_VERSION.fullmatch(display_version):
+        raise ComplianceError(
+            "core display version must be eight lowercase hex characters"
+        )
+    if not SHA256.fullmatch(artifact_sha256):
+        raise ComplianceError("core artifact SHA-256 is invalid")
+    artifact_url = _require_immutable_core_artifact_url(artifact_url, version=version)
+    schema_version = lock.get("schemaVersion")
+    if type(schema_version) is not int:
+        raise ComplianceError("unsupported core lock schema")
+    if schema_version == CORE_LEGACY_LOCK_SCHEMA_VERSION:
+        render_lines = _legacy_core_record_lines
+    elif schema_version == CORE_LOCK_SCHEMA_VERSION:
+        render_lines = _core_record_lines
+    else:
+        raise ComplianceError("unsupported core lock schema")
+    lines = render_lines(
+        lock,
+        lock_digest=hashlib.sha256(raw_lock).hexdigest(),
+        artifact_url=artifact_url,
+        artifact_sha256=artifact_sha256,
+        display_version=display_version,
+    )
     return "\n".join(lines).encode("utf-8")
 
 
@@ -670,6 +1149,13 @@ def _validate_core_record_bytes(
     assert isinstance(artifact_sha256, str)
     assert isinstance(display_version, str)
     try:
+        _require_core_reissue_binding(
+            lock,
+            raw_lock,
+            versions_directory=path.parent,
+            artifact_sha256=artifact_sha256,
+            display_version=display_version,
+        )
         expected = render_core_record(
             lock,
             raw_lock,
@@ -1006,7 +1492,9 @@ def validate_historical_recipe(
     label = display_path(record, root=root)
     expected = expected_digests.get(record.stem)
     if expected is None:
-        schema = {"aria2": "v4", "fetchii-core": "v3", "ffmpeg": "v1"}[component]
+        schema = {"aria2": "v4", "fetchii-core": "v3 or v4", "ffmpeg": "v1"}[
+            component
+        ]
         return [f"{label}: new {component} records must use the locked {schema} schema"]
     try:
         raw = _stable_regular_bytes(
@@ -1045,13 +1533,25 @@ def record_status(component: str, contents: str) -> str:
     if "<SHA256" in contents or "auto-filled" in contents:
         return "legacy recipe; digest not recorded"
     if component == "fetchii-core" and (
-        f"`{CORE_RECORD_SCHEMA}`" in contents
+        f"`{CORE_LEGACY_RECORD_SCHEMA}`" in contents
         and CORE_LOCK_LINK.search(contents)
         and re.search(r"yt-dlp tag:\*\* `[0-9]{4}\.[0-9]{2}\.[0-9]{2}`", contents)
         and re.search(r"yt-dlp commit:\*\* \[`[0-9a-f]{40}`\]", contents)
         and "## Locked dependencies" in contents
     ):
         return "locked v3 record"
+    if component == "fetchii-core" and (
+        f"`{CORE_RECORD_SCHEMA}`" in contents
+        and CORE_LOCK_LINK.search(contents)
+        and re.search(
+            r"Upstream version:\*\* `[0-9]{4}\.[0-9]{2}\.[0-9]{2}(?:\.[0-9]{6})?` "
+            r"\(`(?:stable|nightly)`\)",
+            contents,
+        )
+        and re.search(r"yt-dlp commit:\*\* \[`[0-9a-f]{40}`\]", contents)
+        and "## Locked dependencies" in contents
+    ):
+        return "locked v4 record"
     if component == "aria2":
         try:
             _parse_aria2_v4_record(contents.encode("utf-8"))
@@ -1288,7 +1788,7 @@ def generated_record_errors(*, root: Path = ROOT) -> list[str]:
         if record.name == "TEMPLATE.md":
             continue
         contents = record.read_text(encoding="utf-8")
-        if record_status("fetchii-core", contents) == "locked v3 record":
+        if record_status("fetchii-core", contents) in CORE_LOCKED_RECORD_STATUSES:
             locked_core_versions.add(record.stem)
             errors.extend(validate_manifest_bound_core_record(record, root=root))
         else:
